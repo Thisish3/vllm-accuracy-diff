@@ -34,14 +34,18 @@ def cfg_name(backend: str, kv: str, pc: str) -> str:
     return f"{backend}__kv-{kv}__pc-{pc}"
 
 
-_BACKEND_RE = re.compile(r"Using (\S+) attention backend")
+# vLLM prints either "Using X attention backend" or a "Backends selected" table row
+# like "attention |    24 | FLASH_ATTN | ...".
+_BACKEND_RE = re.compile(r"Using (\S+) attention backend|^\s*attention\s*\|\s*\d+\s*\|\s*(\S+)", re.M)
 
 
 def _backend_from_log(log_path: Path) -> str | None:
     """vLLM logs the chosen backend from the engine process, so read it from the saved log."""
     if not log_path.exists():
         return None
-    found = _BACKEND_RE.findall(log_path.read_text(errors="replace"))
+    text = log_path.read_text(errors="replace")
+    text = re.sub(r"^\(\w+ pid=\d+\) \w+ [\d-]+ [\d:]+ \[[^\]]+\] ", "", text, flags=re.M)
+    found = [a or b for a, b in _BACKEND_RE.findall(text)]
     return found[-1] if found else None
 
 
