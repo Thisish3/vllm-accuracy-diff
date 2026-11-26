@@ -109,29 +109,26 @@ def score_against_ref(res: dict, ref_model) -> dict:
 
 
 def flag_rows(rows: list[dict], abs_tol: float, peer_factor: float) -> None:
-    """Flag configs far from the reference and far from their peers."""
-    by_kv: dict[str, list[dict]] = {}
-    for r in rows:
-        if not r.get("error"):
-            by_kv.setdefault(r["kv"], []).append(r)
-    for kv, group in by_kv.items():
-        peer = statistics.median(abs(r["prefill_max_dnll"]) for r in group)
-        for r in group:
-            worst = max(abs(r["prefill_max_dnll"]), r["decode_mean_abs"])
-            r["flag"] = worst > abs_tol and worst > peer_factor * max(peer, 1e-3)
+    """Flag configs far from the reference and far from the model's other configs.
 
-
-COLS = ["model", "backend_requested", "backend_used", "kv", "prefix_caching",
-        "prefill_mean_abs", "prefill_max_dnll", "decode_mean_abs", "decode_ref_top1", "flag", "error"]
-
-
-def table(rows: list[dict]) -> str:
-    lines = ["| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
-    for r in rows:
-        cells = [str(r.get(c, "")) for c in COLS]
-        cells[-1] = cells[-1][:80]
-        lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines) + "\n"
+    Peers are all configs of the model that ran, whatever their KV dtype: when only
+    one backend supports a dtype, comparing within that dtype would compare a config
+    with itself.
+    """
+    ok = [r for r in rows if not r.get("error")]
+    if not ok:
+        return
+    worst = {id(r): max(abs(r["prefill_max_dnll"]), r["decode_mean_abs"]) for r in ok}
+    peer = statistics.median(worst.values())
+    for r in ok:
+        w = worst[id(r)]
+        r["flag"] = w > abs_tol and w > peer_factor * max(peer, 1e-3)
+    # The median itself can be a broken config when most configs are broken; also
+    # flag anything far above the best config.
+    best = min(worst.values())
+    for r in ok:
+        if worst[id(r)] > abs_tol and worst[id(r)] > 10 * max(best, 1e-3):
+            r["flag"] = True
 
 
 def main() -> None:
