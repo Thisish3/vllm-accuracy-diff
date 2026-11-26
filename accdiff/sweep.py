@@ -131,6 +131,19 @@ def flag_rows(rows: list[dict], abs_tol: float, peer_factor: float) -> None:
             r["flag"] = True
 
 
+COLS = ["model", "backend_requested", "backend_used", "kv", "prefix_caching",
+        "prefill_mean_abs", "prefill_max_dnll", "decode_mean_abs", "decode_ref_top1", "flag", "error"]
+
+
+def table(rows: list[dict]) -> str:
+    lines = ["| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
+    for r in rows:
+        cells = [str(r.get(c, "")) for c in COLS]
+        cells[-1] = cells[-1][:80]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
