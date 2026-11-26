@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import json
+import re
 import statistics
 import subprocess
 import sys
@@ -33,10 +34,24 @@ def cfg_name(backend: str, kv: str, pc: str) -> str:
     return f"{backend}__kv-{kv}__pc-{pc}"
 
 
+_BACKEND_RE = re.compile(r"Using (\S+) attention backend")
+
+
+def _backend_from_log(log_path: Path) -> str | None:
+    """vLLM logs the chosen backend from the engine process, so read it from the saved log."""
+    if not log_path.exists():
+        return None
+    found = _BACKEND_RE.findall(log_path.read_text(errors="replace"))
+    return found[-1] if found else None
+
+
 def run_config(model: str, backend: str, kv: str, pc: str, out: Path, args) -> dict:
     path = out / model.replace("/", "--") / f"{cfg_name(backend, kv, pc)}.json"
     if path.exists():
-        return json.loads(path.read_text())
+        res = json.loads(path.read_text())
+        if not res.get("backend_used"):
+            res["backend_used"] = _backend_from_log(path.with_suffix(".log"))
+        return res
     path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "accdiff.run_vllm", "--model", model, "--backend", backend,
            "--kv", kv, "--prefix-caching", pc, "--max-len", str(args.max_len), "--gpu-util", str(args.gpu_util)]
@@ -53,6 +68,8 @@ def run_config(model: str, backend: str, kv: str, pc: str, out: Path, args) -> d
         tail = [l for l in p.stderr.strip().splitlines() if l.strip()][-3:]
         res = {"model": model, "backend_requested": backend, "kv": kv, "prefix_caching": pc,
                "error": " | ".join(tail)[-600:], "returncode": p.returncode}
+    if not res.get("backend_used"):
+        res["backend_used"] = _backend_from_log(log_path)
     path.write_text(json.dumps(res))
     status = "ERROR " + res["error"][-160:] if res.get("error") else f"ok, used={res.get('backend_used')}, load={res.get('load_s')}s"
     print(f"      -> {status}", flush=True)
