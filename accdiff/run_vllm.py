@@ -1,4 +1,4 @@
-"""Run one vLLM configuration and print a JSON result on the last stdout line.
+"""Run one vLLM configuration and print its JSON result on a line starting with ACCDIFF_RESULT.
 
 Each configuration runs in its own process: vLLM does not fully release GPU
 memory between LLM instances, and a crash in one backend must not end the sweep.
@@ -115,7 +115,8 @@ def main() -> None:
         "prefill": prefill,
         "decode": decode,
     }
-    sys.stdout.write("\n" + json.dumps(result) + "\n")
+    sys.stdout.write("\nACCDIFF_RESULT " + json.dumps(result) + "\n")
+    sys.stdout.flush()
 
 
 if __name__ == "__main__":

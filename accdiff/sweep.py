@@ -47,8 +47,9 @@ def run_config(model: str, backend: str, kv: str, pc: str, out: Path, args) -> d
     log_path = path.with_suffix(".log")
     log_path.write_text(p.stdout[-20000:] + "\n----- stderr -----\n" + p.stderr[-40000:])
     try:
-        res = json.loads(p.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError):
+        line = next(l for l in reversed(p.stdout.splitlines()) if l.startswith("ACCDIFF_RESULT "))
+        res = json.loads(line[len("ACCDIFF_RESULT "):])
+    except (StopIteration, json.JSONDecodeError):
         tail = [l for l in p.stderr.strip().splitlines() if l.strip()][-3:]
         res = {"model": model, "backend_requested": backend, "kv": kv, "prefix_caching": pc,
                "error": " | ".join(tail)[-600:], "returncode": p.returncode}
