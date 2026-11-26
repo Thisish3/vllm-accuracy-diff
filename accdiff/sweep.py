@@ -53,6 +53,8 @@ def run_config(model: str, backend: str, kv: str, pc: str, out: Path, args) -> d
         res = {"model": model, "backend_requested": backend, "kv": kv, "prefix_caching": pc,
                "error": " | ".join(tail)[-600:], "returncode": p.returncode}
     path.write_text(json.dumps(res))
+    status = "ERROR " + res["error"][-160:] if res.get("error") else f"ok, used={res.get('backend_used')}, load={res.get('load_s')}s"
+    print(f"      -> {status}", flush=True)
     return res
 
 
@@ -96,6 +98,19 @@ def flag_rows(rows: list[dict], abs_tol: float, peer_factor: float) -> None:
             r["flag"] = worst > abs_tol and worst > peer_factor * max(peer, 1e-3)
 
 
+COLS = ["model", "backend_requested", "backend_used", "kv", "prefix_caching",
+        "prefill_mean_abs", "prefill_max_dnll", "decode_mean_abs", "decode_ref_top1", "flag", "error"]
+
+
+def table(rows: list[dict]) -> str:
+    lines = ["| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
+    for r in rows:
+        cells = [str(r.get(c, "")) for c in COLS]
+        cells[-1] = cells[-1][:80]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
@@ -117,7 +132,8 @@ def main() -> None:
     from accdiff.ref_hf import load
 
     summary = []
-    for model in args.models:
+    for mi, model in enumerate(args.models, 1):
+        print(f"\n##### model {mi}/{len(args.models)}: {model}", flush=True)
         results = [run_config(model, b, kv, pc, args.out, args)
                    for kv in args.kv for b in args.backends for pc in args.prefix_caching]
         ref_model = load(model, args.ref_device)
@@ -129,14 +145,10 @@ def main() -> None:
             r["model"] = model
         summary += rows
         (args.out / "summary.json").write_text(json.dumps(summary, indent=1))
+        (args.out / "summary.md").write_text(table(summary))
+        print(f"\n=== {model}: {sum(bool(r.get('flag')) for r in rows)} flagged ===\n" + table(rows), flush=True)
 
-    cols = ["model", "backend_requested", "backend_used", "kv", "prefix_caching",
-            "prefill_mean_abs", "prefill_max_dnll", "decode_mean_abs", "decode_ref_top1", "flag", "error"]
-    lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
-    for r in summary:
-        lines.append("| " + " | ".join(str(r.get(c, "")) for c in cols) + " |")
-    (args.out / "summary.md").write_text("\n".join(lines) + "\n")
-    print("\n".join(lines))
+    print(f"\n[done] {len(summary)} configs, {sum(bool(r.get('flag')) for r in summary)} flagged", flush=True)
 
 
 if __name__ == "__main__":
