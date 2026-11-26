@@ -13,6 +13,10 @@ import logging
 import re
 import sys
 import time
+import os
+
+# Run the engine in this process so the backend-selection log reaches our handler.
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 from accdiff.texts import DECODE_PROMPTS, TEXTS
 

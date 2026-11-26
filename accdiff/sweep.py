@@ -60,7 +60,8 @@ def run_config(model: str, backend: str, kv: str, pc: str, out: Path, args) -> d
     print(f"[run] {model} {cfg_name(backend, kv, pc)}", flush=True)
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
     log_path = path.with_suffix(".log")
-    log_path.write_text(p.stdout[-20000:] + "\n----- stderr -----\n" + p.stderr[-40000:])
+    stdout_log = "\n".join(l for l in p.stdout.splitlines() if not l.startswith("ACCDIFF_RESULT "))
+    log_path.write_text(stdout_log + "\n----- stderr -----\n" + p.stderr)
     try:
         line = next(l for l in reversed(p.stdout.splitlines()) if l.startswith("ACCDIFF_RESULT "))
         res = json.loads(line[len("ACCDIFF_RESULT "):])
