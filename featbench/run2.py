@@ -23,7 +23,11 @@ SPEC_DRAFT = '{"method": "draft_model", "model": "Qwen/Qwen2.5-0.5B-Instruct", "
 CONFIGS = {
     "baseline": [],
     "spec_ngram": ["--speculative-config", SPEC_NGRAM],
-    "spec_draft": ["--speculative-config", SPEC_DRAFT],
+    # Target + draft + two sets of CUDA graphs leave no KV cache on 8 GB at the default
+    # max_num_seqs=256; 64 is enough for concurrency 32. baseline_s64 checks that this
+    # setting alone does not move the numbers.
+    "spec_draft": ["--speculative-config", SPEC_DRAFT, "--max-num-seqs", "64"],
+    "baseline_s64": ["--max-num-seqs", "64"],
     "chunk_512": ["--max-num-batched-tokens", "512"],
 }
 
@@ -34,6 +38,8 @@ OPEN_RATE = ["--request-rate", "8", "--burstiness", "1.0"]
 PLAN = [
     *[(cfg, wl, args, [1, 8, 32], None)
       for cfg in ["baseline", "spec_ngram", "spec_draft"]
+      for wl, args in [("random_512_128", WORKLOADS["random_512_128"]), ("instructcoder_128", INSTRUCTCODER)]],
+    *[("baseline_s64", wl, args, [32], None)
       for wl, args in [("random_512_128", WORKLOADS["random_512_128"]), ("instructcoder_128", INSTRUCTCODER)]],
     *[(cfg, "open_random_r8", WORKLOADS["random_512_128"] + OPEN_RATE, [1000], 400)
       for cfg in ["baseline", "chunk_512"]],
