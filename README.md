@@ -1,9 +1,57 @@
-# vllm-accuracy-diff
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="vllm-accuracy-diff" width="64">
+  </picture>
+</p>
 
-vLLM을 한 GPU에서 두 방향으로 재 본 저장소입니다.
+<h1 align="center">vllm-accuracy-diff</h1>
 
-1. **정확도**(`accdiff/`): 어텐션 백엔드와 KV 캐시 자료형을 바꿔 가며, 같은 입력의 토큰 확률을 Hugging Face Transformers 기준값과 비교합니다. "오류 없이 돌지만 출력이 조용히 틀리는" 조합을 찾는 게 목적입니다.
-2. **성능**(`featbench/`): prefix caching, chunked prefill, CUDA graph 같은 서빙 기능을 하나씩 바꿔 가며 처리량과 지연 시간을 반복 측정하고, 차이가 잡음보다 큰지 신뢰 구간으로 판단합니다.
+<p align="center">
+  <b>vLLM의 백엔드와 서빙 기능을 바꿔 가며, 출력이 맞는지와 얼마나 빨라지는지를 직접 재 본 기록.</b><br>
+  정확도는 Hugging Face Transformers 기준값과 비교하고, 성능은 기능을 하나씩 바꿔 반복 측정한 뒤 신뢰 구간으로 판단합니다.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/vLLM-main%20f9d1824a7-30a2ff" alt="vLLM main">
+  <img src="https://img.shields.io/badge/GPU-RTX%203060%20Ti%20(SM86)-555" alt="RTX 3060 Ti">
+  <a href="https://github.com/vllm-project/vllm/pull/70241"><img src="https://img.shields.io/badge/found-vLLM%20%2370241-8250df" alt="vLLM PR 70241"></a>
+  <a href="https://github.com/huggingface/transformers/pull/51359"><img src="https://img.shields.io/badge/found-Transformers%20%2351359-8250df" alt="Transformers PR 51359"></a>
+</p>
+
+<p align="center">
+  <a href="#빠른-시작"><b>빠른 시작</b></a> ·
+  <a href="#1-정확도-비교"><b>정확도</b></a> ·
+  <a href="#이-하니스로-찾은-버그"><b>찾은 버그</b></a> ·
+  <a href="#2-서빙-기능별-성능"><b>성능</b></a> ·
+  <a href="#추측-디코딩"><b>추측 디코딩</b></a>
+</p>
+
+> [!NOTE]
+> GPU 한 장(RTX 3060 Ti 8GB, WSL2)과 1.5B 이하 모델로 잰 결과입니다. 큰 모델이나 여러 GPU에서는 숫자가 달라질 수 있고, 그 부분은 재 보지 않았습니다.
+
+## 빠른 시작
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+VLLM_USE_PRECOMPILED=1 uv pip install -e ~/vllm --torch-backend=auto   # vLLM main 소스
+uv pip install transformers accelerate datasets
+
+# FlashInfer는 처음 실행할 때 커널을 컴파일합니다. torch와 같은 CUDA 13 nvcc를 쓰게 합니다.
+export CUDA_HOME=$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME/bin:$PATH
+
+python -m accdiff.sweep --out results/acc --models bigscience/bloom-560m   # 정확도: 양성 대조군 하나
+python -m featbench.run --out results/feat && python -m featbench.analyze results/feat   # 성능
+```
+
+## 담은 것
+
+| 폴더 | 하는 일 |
+|---|---|
+| [`accdiff/`](accdiff) | 설정마다 vLLM을 따로 띄워 토큰 log 확률을 받고(`run_vllm.py`), Transformers 기준값과 다른 설정들의 중앙값에 비교해 표시(`sweep.py`) |
+| [`featbench/`](featbench) | 서버를 설정별로 띄워 `vllm bench serve`를 반복(`run.py`, `run2.py`), Welch 구간으로 비교(`analyze.py`), 토큰 도착 시각에서 엔진 스텝 복원(`timeline.py`), 그래프(`charts.py`) |
+| [`docs/results/`](docs/results) | 정확도·성능 전체 결과표 |
 
 측정 환경: RTX 3060 Ti 8GB(SM86), WSL2 Ubuntu 22.04, vLLM main `f9d1824a7`(2026-11-26), torch 2.14.0+cu132.
 
@@ -92,22 +140,12 @@ n-gram(프롬프트·출력에서 같은 패턴 찾기)과 draft 모델(Qwen2.5-
 - draft 설정은 8GB에서 메모리가 모자라 `--max-num-seqs 64`로 띄웠습니다. 같은 값의 baseline(`baseline_s64`)은 baseline과 ±2 % 안이었습니다.
 - 추측 디코딩을 켜면 토큰이 여러 개씩 한꺼번에 오기 때문에 토큰 간격(ITL)으로는 비교하지 않았습니다.
 
-## 실행
-
-```bash
-uv venv --python 3.12 && source .venv/bin/activate
-VLLM_USE_PRECOMPILED=1 uv pip install -e ~/vllm --torch-backend=auto
-uv pip install transformers accelerate
-export CUDA_HOME=$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME/bin:$PATH  # FlashInfer JIT용 nvcc
-
-python -m accdiff.sweep --out results/acc --models bigscience/bloom-560m   # 양성 대조군
-python -m accdiff.sweep --out results/acc                                  # 정확도 전체
-python -m featbench.run --out results/feat && python -m featbench.analyze results/feat
-python -m featbench.diag --out results/diag && python -m featbench.timeline results/diag/*__c32.json
-```
-
 ## 한계
 
 - GPU 한 장, 1.5B 이하 모델, WSL2입니다. 큰 모델에서는 CUDA graph 효과가 작아지고 prefill 비중이 커질 것으로 보지만 재 보지 않았습니다.
 - 스텝 시간은 클라이언트 쪽 토큰 도착 시각으로 복원해서, 스트리밍·네트워크 지연이 섞입니다. 짧은 스텝은 근삿값입니다.
 - 정확도 비교는 토큰 확률만 봅니다. 과제 정답률(lm-eval 등)은 아직 붙이지 않았습니다.
+
+## 라이선스
+
+[Apache License 2.0](LICENSE)을 따릅니다.
