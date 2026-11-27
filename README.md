@@ -1,39 +1,91 @@
 # vllm-accuracy-diff
 
-vLLM의 어텐션 백엔드(FlashAttention, FlashInfer, Triton, FlexAttention)와 KV 캐시 자료형(auto, fp8)을 바꿔 가며, 같은 입력에 대한 출력 확률을 Hugging Face Transformers(eager, fp32) 기준값과 비교합니다. 백엔드끼리도 서로 비교해서, 혼자 크게 어긋나는 조합을 표시합니다.
+vLLM을 한 GPU에서 두 방향으로 재 본 저장소입니다.
 
-목표는 "오류 없이 돌지만 출력이 조용히 틀리는" 조합을 찾는 것입니다. 예: vLLM #67772(ALiBi 모델이 FlashInfer + FP8 KV에서 ALiBi를 잃음)는 이 방식으로 잡혀야 하는 알려진 버그라서, 양성 대조군으로 씁니다.
+1. **정확도**(`accdiff/`): 어텐션 백엔드와 KV 캐시 자료형을 바꿔 가며, 같은 입력의 토큰 확률을 Hugging Face Transformers 기준값과 비교합니다. "오류 없이 돌지만 출력이 조용히 틀리는" 조합을 찾는 게 목적입니다.
+2. **성능**(`featbench/`): prefix caching, chunked prefill, CUDA graph 같은 서빙 기능을 하나씩 바꿔 가며 처리량과 지연 시간을 반복 측정하고, 차이가 잡음보다 큰지 신뢰 구간으로 판단합니다.
 
-## 무엇을 비교하나
+측정 환경: RTX 3060 Ti 8GB(SM86), WSL2 Ubuntu 22.04, vLLM main `f9d1824a7`(2026-11-26), torch 2.14.0+cu132.
+
+## 1. 정확도 비교
+
+### 무엇을 비교하나
 
 | 경로 | 방법 |
 |---|---|
 | prefill | 고정 텍스트 4개(산문, 코드, 숫자, 긴 글)의 토큰별 log p를 `prompt_logprobs`로 받아 기준과 비교 |
 | decode | 짧은 프롬프트 3개에서 greedy로 48토큰 생성, 그 토큰들의 log p를 기준 모델이 같은 토큰에 준 값과 비교. 기준 모델의 1순위와 같은 비율도 기록 |
 
-표시(flag) 규칙: 최악 지표(긴 글 포함 prefill의 NLL 차이, decode 평균 |Δlog p|)가 `--abs-tol`(기본 0.1)보다 크고, 같은 KV 자료형의 다른 백엔드 중앙값의 `--peer-factor`(기본 3)배보다 클 때. 값은 첫 실행 결과를 보고 조정합니다.
+표시(flag) 규칙: 가장 나쁜 지표가 0.1보다 크고, 같은 모델의 다른 설정들 중앙값의 3배(또는 가장 좋은 설정의 10배)보다 클 때입니다. 기준 하나만 믿지 않고 다른 백엔드와도 비교하는 이유는 아래 Falcon 사례에 있습니다.
 
-## 실행 (데스크탑, RTX 3060 Ti, WSL2)
+### 결과 (모델 6개 × 백엔드 5개 × KV 2종 = 60개 조합)
+
+| 모델 | 결과 |
+|---|---|
+| opt-125m, SmolLM2-360M, Qwen2.5-0.5B, Qwen3-0.6B | 지원되는 조합은 모두 기준과 거의 같음(prefill NLL 차이 0.003 이하). fp8 KV에서는 오차가 커지지만 양자화로 예상되는 수준. Qwen2.5는 fp8에서 decode 1순위 일치가 93.8 %로 가장 많이 흔들림 |
+| bloom-560m (ALiBi) | **FlashInfer 조합 3개 표시**(NLL +5.1~5.4). 알려진 vLLM [#67772](https://github.com/vllm-project/vllm/issues/67772)(FlashInfer가 ALiBi를 무시)이 SM86에서도 재현됨. fp8을 켜면 vLLM이 FlashInfer를 자동으로 골라 경고 없이 틀린 출력을 냄 |
+| falcon-rw-1b (ALiBi) | 수상한 결과 두 가지에서 **새 버그 2개**를 찾음(아래) |
+
+지원하지 않는 조합(예: SM86의 FlashAttention + fp8, Triton + fp8, FlexAttention + ALiBi)은 모두 명확한 오류로 시작을 거부했습니다. 조용히 다른 길로 가지 않았다는 뜻이라 이것도 정상 결과입니다. 전체 표: [`docs/results/accdiff-2026-11-27.md`](docs/results/accdiff-2026-11-27.md)
+
+### 이 하니스로 찾은 버그
+
+| 어디 | 증상 | 원인 | 올린 것 |
+|---|---|---|---|
+| vLLM | Falcon에서 `--kv-cache-dtype fp8`이 무시됨. fp8을 켜도 KV 캐시 토큰 수(9,216)와 출력이 그대로 | `falcon.py`가 RoPE·ALiBi 어텐션 층을 만들 때 `cache_config`를 넘기지 않아, 층이 KV 자료형을 `auto`로 잡음 | 이슈 [#70240](https://github.com/vllm-project/vllm/issues/70240), PR [#70241](https://github.com/vllm-project/vllm/pull/70241) |
+| Transformers | Falcon의 eager 어텐션이 긴 문장에서 틀림. 모든 vLLM 백엔드가 기준과 −1.1 어긋나 보였던 원인 | 4.45(#31421)부터 ALiBi 편향을 마스크에 미리 합치는데, eager 경로가 한 번 더 더해 기울기가 2배가 됨 | PR [#51359](https://github.com/huggingface/transformers/pull/51359) |
+
+두 번째는 **기준값 자체가 틀린** 경우였습니다. vLLM 백엔드들끼리는 서로 같고 기준만 달랐던 점, 그리고 같은 Transformers의 sdpa 구현이 vLLM과 일치했던 점이 단서였습니다.
+
+## 2. 서빙 기능별 성능
+
+### 방법
+
+- 모델 Qwen2.5-1.5B-Instruct, `vllm serve` + `vllm bench serve`
+- 기준(baseline)에서 기능 하나만 바꾼 설정 5개, 그리고 baseline과 똑같은 설정을 서버만 다시 띄워 돌린 대조군(`baseline_b`)
+- 부하 2종: 랜덤(입력 512, 출력 128), 공통 앞부분(1024)이 반복되는 요청
+- 동시 사용자 1, 8, 32명 × 5회 반복. 차이는 Welch 95 % 구간이 0을 포함하지 않을 때만 "효과"로 봅니다.
+
+![기능별 효과](docs/images/feat_effects_c32.png)
+
+### 결과 (동시 32명)
+
+| 바꾼 것 | 결과 |
+|---|---|
+| CUDA graph 끔 | 토큰 간격 8.7 → 30.5 ms, 처리량 −46~54 %. 1.5B는 작아서 커널을 띄우는 CPU 시간이 계산보다 큼 |
+| prefix caching 끔 | 공통 앞부분 부하에서 처리량 −59 %, 첫 토큰 시간 +91 %. 랜덤 부하의 중앙값은 차이 없음 |
+| chunked prefill 끔 | 랜덤 부하에서 토큰 간격 p99가 187 → 158 ms로 **좋아짐**(예상과 반대) |
+| chunk 512 | 토큰 간격 p99 −68 %, 첫 토큰 시간 p50 −56 %. 대신 처리량 −4.7 %, 첫 토큰 시간 p99 +8 % |
+| 서버만 재실행 | 처리량 중앙값은 ±0.5 % 안에서 재현. p99 지표는 재실행만으로 ±10 % 흔들려서, p99 차이 15 % 미만은 효과로 보지 않음 |
+
+### 왜 그렇게 나왔나
+
+클라이언트가 받은 토큰 시각을 모으면 엔진 스텝의 끝 시각이 보입니다(실행 중인 모든 요청이 스텝마다 토큰을 하나씩 받기 때문). 이것으로 스텝 시간을 복원했습니다([`featbench/timeline.py`](featbench/timeline.py)).
+
+![스텝 시간](docs/images/step_timeline_c32.png)
+
+- 디코드만 하는 스텝은 약 11.5 ms, 512토큰 프롬프트를 함께 처리하는 스텝은 프롬프트 하나당 약 50~60 ms입니다. **토큰 간격 p99는 가장 긴 혼합 스텝의 길이**입니다.
+- 예산(`max_num_batched_tokens`)은 baseline과 chunked prefill 끔 모두 2,048입니다. chunked prefill을 끄면 디코드 토큰이 예산 일부를 차지해 512토큰 프롬프트가 한 스텝에 3개까지만 들어갑니다. 켜면 남은 예산을 4번째 프롬프트의 일부로 채워 스텝이 더 길어집니다(최대 187 ms vs 166 ms).
+- chunk 512에서 첫 토큰 시간 중앙값이 크게 좋아진 데에는 **측정 방식의 효과**가 섞여 있습니다. 동시 사용자 수가 고정된 부하에서는 같은 스텝에서 끝난 요청들이 함께 돌아와 다시 함께 들어옵니다. baseline에서는 요청의 69 %가 직전 요청과 5 ms 안에 몰려 들어왔고, chunk 512에서는 0 %였습니다. 독립적으로 들어오는 실제 트래픽(열린 부하)에서 다시 확인합니다(진행 중).
+
+전체 표: [`docs/results/featbench-2026-11-27.md`](docs/results/featbench-2026-11-27.md)
+
+## 실행
 
 ```bash
-cd ~/vllm-accuracy-diff
 uv venv --python 3.12 && source .venv/bin/activate
-VLLM_USE_PRECOMPILED=1 uv pip install -e ~/vllm --torch-backend=auto   # vLLM main
+VLLM_USE_PRECOMPILED=1 uv pip install -e ~/vllm --torch-backend=auto
 uv pip install transformers accelerate
+export CUDA_HOME=$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$CUDA_HOME/bin:$PATH  # FlashInfer JIT용 nvcc
 
-# 1) 양성 대조군부터: bloom-560m에서 FlashInfer + fp8만 표시되어야 함
-python -m accdiff.sweep --out results/$(date +%F)-control --models bigscience/bloom-560m
-
-# 2) 전체
-python -m accdiff.sweep --out results/$(date +%F)
+python -m accdiff.sweep --out results/acc --models bigscience/bloom-560m   # 양성 대조군
+python -m accdiff.sweep --out results/acc                                  # 정확도 전체
+python -m featbench.run --out results/feat && python -m featbench.analyze results/feat
+python -m featbench.diag --out results/diag && python -m featbench.timeline results/diag/*__c32.json
 ```
 
-- 설정 하나는 별도 프로세스로 돌고, 결과는 `results/.../<모델>/<설정>.json`(+ `.log`)에 남습니다. 중간에 끊겨도 다시 실행하면 이어서 합니다.
-- 결과 표: `results/.../summary.md`
-- 지원하지 않는 조합은 `error` 칸에 이유가 남습니다. 이것도 결과입니다(예: 경고 없이 다른 백엔드로 바뀌는지, 명확한 오류인지).
+## 한계
 
-## 표시가 뜨면
-
-1. 같은 설정으로 `--eager`를 켜고 다시 돌려 CUDA graph·compile 문제인지 나눕니다.
-2. vLLM 이슈와 PR에서 같은 증상이 이미 있는지 찾습니다.
-3. 최소 재현 스크립트(#67772처럼 10줄 안팎)를 만들고, 원인 코드를 찾은 뒤 이슈/PR로 올립니다.
+- GPU 한 장, 1.5B 이하 모델, WSL2입니다. 큰 모델에서는 CUDA graph 효과가 작아지고 prefill 비중이 커질 것으로 보지만 재 보지 않았습니다.
+- 스텝 시간은 클라이언트 쪽 토큰 도착 시각으로 복원해서, 스트리밍·네트워크 지연이 섞입니다. 짧은 스텝은 근삿값입니다.
+- 정확도 비교는 토큰 확률만 봅니다. 과제 정답률(lm-eval 등)은 아직 붙이지 않았습니다.
