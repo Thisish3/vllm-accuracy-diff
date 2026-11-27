@@ -31,6 +31,7 @@ plt.rcParams.update({
     "xtick.color": "#57606a",
     "ytick.color": "#57606a",
     "figure.dpi": 160,
+    "axes.axisbelow": True,
 })
 BETTER, WORSE, SAME = "#2a78d6", "#d1453b", "#9b9a95"
 NAMES = {
@@ -114,6 +115,69 @@ def step_chart(diag: Path, out: Path) -> None:
     plt.close(fig)
 
 
+def spec_chart(data2: dict, out: Path) -> None:
+    """Throughput change vs baseline for speculative decoding, by concurrency."""
+    concs = [1, 8, 32]
+    series = [("spec_ngram", "n-gram", "#2a78d6"), ("spec_draft", "draft 모델 (0.5B)", "#eda100")]
+    panels = [("instructcoder_128", "InstructCoder (실제 코드 수정 요청)"),
+              ("random_512_128", "랜덤 토큰 입력 (출력이 '000…' 반복으로 무너짐)")]
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.6), sharey=True)
+    for ax, (wl, title) in zip(axes, panels):
+        for k, (cfg, label, color) in enumerate(series):
+            ys, es = [], []
+            for c in concs:
+                base = [r["output_throughput"] for r in data2[("baseline", wl, c)]]
+                xs = [r["output_throughput"] for r in data2[(cfg, wl, c)]]
+                d, h = welch(base, xs)
+                bm = statistics.fmean(base)
+                ys.append(d / bm * 100)
+                es.append(h / bm * 100)
+            xpos = [i + (k - 0.5) * 0.28 for i in range(len(concs))]
+            ax.bar(xpos, ys, width=0.26, color=color, label=label, yerr=es, capsize=3, edgecolor="white", linewidth=2)
+            for x, y, e in zip(xpos, ys, es):
+                tip = y + e if y >= 0 else y - e
+                ax.annotate(f"{y:+.0f}%", (x, tip), xytext=(0, 4 if y >= 0 else -12), textcoords="offset points",
+                            ha="center", fontsize=8.5, color="#1f2328")
+        ax.axhline(0, color="#57606a", lw=1)
+        ax.set_xticks(range(len(concs)), [f"동시 {c}명" for c in concs])
+        ax.set_title(title, fontsize=11, loc="left")
+        ax.grid(axis="x", visible=False)
+    axes[0].set_ylabel("처리량 변화 (baseline 대비 %)", fontsize=10)
+    axes[0].legend(frameon=False, fontsize=9, loc="lower left")
+    fig.suptitle("추측 디코딩은 GPU가 한가할 때만 이득이다 (3회 반복, 95% 구간)", fontsize=13, x=0.01, ha="left")
+    fig.text(0.01, 0.005, "Qwen2.5-1.5B, 추측 토큰 4개, RTX 3060 Ti. 랜덤 입력은 출력이 반복으로 무너져 n-gram 이득이 부풀려짐",
+             fontsize=9, color="#57606a")
+    fig.tight_layout(rect=(0, 0.04, 1, 0.94))
+    fig.savefig(out, facecolor="white")
+    plt.close(fig)
+
+
+def loop_chart(data: dict, data2: dict, out: Path) -> None:
+    """chunk_512 vs baseline under the closed loop (32 users) and the open loop (8 req/s)."""
+    rows = [("median_ttft_ms", "첫 토큰 시간 p50"), ("p99_itl_ms", "토큰 간격 p99")]
+    cases = [("닫힌 부하\n(동시 32명 고정)", data, "random_512_128", 32),
+             ("열린 부하\n(초당 8개, 무작위 도착)", data2, "open_random_r8", 1000)]
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    for ax, (key, title) in zip(axes, rows):
+        for i, (label, src, wl, c) in enumerate(cases):
+            for k, (cfg, color) in enumerate([("baseline", "#9b9a95"), ("chunk_512", "#2a78d6")]):
+                vals = [r[key] for r in src[(cfg, wl, c)]]
+                m = statistics.fmean(vals)
+                h = statistics.stdev(vals) * 2.776 / len(vals) ** 0.5 if len(vals) > 1 else 0
+                x = i + (k - 0.5) * 0.32
+                ax.bar(x, m, width=0.3, color=color, yerr=h, capsize=3, edgecolor="white", linewidth=2,
+                       label=("baseline" if cfg == "baseline" else "chunk 512") if i == 0 else None)
+                ax.annotate(f"{m:.0f}", (x, m + h), xytext=(0, 4), textcoords="offset points", ha="center", fontsize=9)
+        ax.set_xticks(range(len(cases)), [c[0] for c in cases], fontsize=9.5)
+        ax.set_title(f"{title} (ms, 낮을수록 좋음)", fontsize=11, loc="left")
+        ax.grid(axis="x", visible=False)
+    axes[0].legend(frameon=False, fontsize=9)
+    fig.suptitle("chunk 512의 첫 토큰 시간 개선은 닫힌 부하에서만, 토큰 간격 개선은 양쪽 모두", fontsize=13, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    fig.savefig(out, facecolor="white")
+    plt.close(fig)
+
+
 def main() -> None:
     feat, diag, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
@@ -121,6 +185,10 @@ def main() -> None:
     effect_chart(data, 32, out / "feat_effects_c32.png")
     effect_chart(data, 8, out / "feat_effects_c8.png")
     step_chart(diag, out / "step_timeline_c32.png")
+    if len(sys.argv) > 4:
+        data2 = load(Path(sys.argv[4]))
+        spec_chart(data2, out / "spec_decode.png")
+        loop_chart(data, data2, out / "chunk_open_vs_closed.png")
     print("written:", sorted(p.name for p in out.glob("*.png")))
 
 
